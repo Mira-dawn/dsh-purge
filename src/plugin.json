@@ -1,9 +1,9 @@
 {
   "manifestVersion": 1,
-  "id": "mira-dawn.dsh-purge",
+  "id": "mira-dawn.pojia",
   "name": {
-    "default": "DSH Purge",
-    "zh-CN": "破甲注入器"
+    "default": "Pojia Injector Mod",
+    "zh-CN": "破甲注入器·二改"
   },
   "version": "1.0.8",
   "publisher": "mira-dawn",
