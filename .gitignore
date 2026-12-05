@@ -6,3 +6,7 @@ vrun/
 candidate-index.json
 base-index.json
 pr-index.json
+store-README.md
+store-index.schema.json
+store-validate_index.py
+store-workflow.yml
