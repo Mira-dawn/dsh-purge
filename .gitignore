@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 .DS_Store
 *.zip
+vrun/
+candidate-index.json
+base-index.json
+pr-index.json

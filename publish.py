@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Publish dsh.purge to GitHub and open the store index PR.
+"""Push the local release repo to an existing GitHub repository, publish the
+Release asset, then open the store index PR.
 
-Token resolution order: GH_PAT / GITHUB_TOKEN env, then the token already
-embedded in the workspace ce-clone git remote. The token is never printed.
+Token: GH_PAT / GITHUB_TOKEN, else the token embedded in the ce-clone remote.
+Fails early with a clear message when the target repository does not exist,
+because a GitHub App user token cannot create repositories.
 """
 import base64
 import json
@@ -16,7 +18,6 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SRC = ROOT / "src"
 PLUGIN_ID = "dsh.purge"
 VERSION = "1.0.8"
 ARCHIVE = ROOT / f"{PLUGIN_ID}_{VERSION}.zip"
@@ -44,30 +45,28 @@ def resolve_token():
 TOKEN = resolve_token()
 
 
-def api(method, path, *, data=None, raw=None, content_type="application/json",
-        accept="application/vnd.github+json"):
+def api(method, path, *, data=None, raw=None, content_type="application/json"):
     url = path if path.startswith("https://") else f"https://api.github.com{path}"
     body = raw
     if data is not None:
         body = json.dumps(data).encode()
     req = urllib.request.Request(url, data=body, method=method)
     req.add_header("Authorization", f"Bearer {TOKEN}")
-    req.add_header("Accept", accept)
+    req.add_header("Accept", "application/vnd.github+json")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
     req.add_header("User-Agent", f"{PLUGIN_ID}-publisher")
     if body is not None:
         req.add_header("Content-Type", content_type)
     try:
-        with urllib.request.urlopen(req, timeout=90) as r:
+        with urllib.request.urlopen(req, timeout=120) as r:
             payload = r.read()
             return r.status, (json.loads(payload) if payload else None)
     except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")
+        text = e.read().decode("utf-8", "replace")
         try:
-            detail = json.loads(detail)
+            return e.code, json.loads(text)
         except ValueError:
-            pass
-        return e.code, {"error": detail}
+            return e.code, {"error": text[:400]}
 
 
 def step(label, ok, detail=""):
@@ -75,53 +74,44 @@ def step(label, ok, detail=""):
     return ok
 
 
-def ensure_repo():
-    status, body = api("GET", f"/repos/{SLUG}")
+def push_tag_via_api():
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                         capture_output=True, text=True).stdout.strip()
+    if not sha:
+        return step("resolve local HEAD", False, "git rev-parse returned nothing")
+    status, body = api("GET", f"/repos/{SLUG}/git/ref/tags/{TAG}")
     if status == 200:
-        return step("repository exists", True, body["full_name"])
-    if status != 404:
-        return step("query repository", False, str(body)[:300])
-    status, body = api("POST", "/user/repos", data={
-        "name": REPO,
-        "description": "DSH Purge (dsh.purge) — AiCode 破甲注入器：提示词库注入 + 红队技能包",
-        "private": False,
-        "has_issues": True,
-        "has_wiki": False,
-    })
-    ok = step("create repository", status in (200, 201),
-              (body or {}).get("full_name") or str(body)[:300])
-    if not ok:
-        print(f"\n请在 GitHub 网页手动创建空仓库 {SLUG}，然后重跑本脚本。", file=sys.stderr)
-    return ok
+        existing = body["object"]["sha"]
+        if existing == sha:
+            return step(f"tag {TAG} exists", True, sha[:12])
+        api("PATCH", f"/repos/{SLUG}/git/refs/tags/{TAG}", data={"sha": sha, "force": True})
+        return step(f"tag {TAG} moved", True, f"{existing[:12]} -> {sha[:12]}")
+    status, body = api("POST", f"/repos/{SLUG}/git/refs",
+                       data={"ref": f"refs/tags/{TAG}", "sha": sha})
+    return step(f"tag {TAG} created", status in (200, 201),
+                body.get("ref") or str(body)[:300])
 
 
 def push_source():
     token_url = f"https://x-access-token:{TOKEN}@github.com/{SLUG}.git"
-    if not (ROOT / ".git").exists():
-        subprocess.run(["git", "init", "-q"], cwd=ROOT, check=True)
-    subprocess.run(["git", "checkout", "-q", "-B", "main"], cwd=ROOT, check=False)
-    subprocess.run(["git", "config", "user.name", USER], cwd=ROOT, check=True)
-    subprocess.run(["git", "config", "user.email", f"{USER}@users.noreply.github.com"],
-                   cwd=ROOT, check=True)
     remotes = subprocess.run(["git", "remote"], cwd=ROOT, capture_output=True, text=True).stdout.split()
     if "origin" in remotes:
         subprocess.run(["git", "remote", "set-url", "origin", token_url], cwd=ROOT, check=True)
     else:
         subprocess.run(["git", "remote", "add", "origin", token_url], cwd=ROOT, check=True)
-    subprocess.run(["git", "add", "-A"], cwd=ROOT, check=True)
-    if subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
-                      capture_output=True, text=True).stdout.strip():
-        subprocess.run(["git", "commit", "-q", "-m", f"release: {PLUGIN_ID} {VERSION}"],
-                       cwd=ROOT, check=True)
-    r = subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=ROOT,
-                       capture_output=True, text=True)
-    ok = step("push main", r.returncode == 0, r.stderr.strip()[:300])
-    if not ok:
-        return False
-    subprocess.run(["git", "tag", "-f", TAG], cwd=ROOT, capture_output=True, text=True)
-    r = subprocess.run(["git", "push", "-q", "-f", "origin", TAG], cwd=ROOT,
-                       capture_output=True, text=True)
-    return step(f"push tag {TAG}", r.returncode == 0, r.stderr.strip()[:300])
+
+    local_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                               capture_output=True, text=True).stdout.strip()
+    status, ref = api("GET", f"/repos/{SLUG}/git/ref/heads/main")
+    remote_sha = ref["object"]["sha"] if status == 200 else ""
+    if remote_sha == local_sha:
+        step("push main", True, f"already at {local_sha[:12]}")
+    else:
+        r = subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=ROOT,
+                           capture_output=True, text=True)
+        if not step("push main", r.returncode == 0, r.stderr.strip()[:300]):
+            return False
+    return push_tag_via_api()
 
 
 def ensure_release():
@@ -132,7 +122,7 @@ def ensure_release():
         status, rel = api("POST", f"/repos/{SLUG}/releases", data={
             "tag_name": TAG,
             "name": f"{PLUGIN_ID} {VERSION}",
-            "body": f"{PLUGIN_ID} {VERSION}\n\n发布仓库迁移至 {SLUG}。",
+            "body": f"{PLUGIN_ID} {VERSION}\n\n发布仓库：https://github.com/{SLUG}",
             "draft": False,
             "prerelease": False,
         })
@@ -145,8 +135,8 @@ def ensure_release():
     if status == 200:
         for a in assets:
             if a["name"] == asset_name:
-                step("asset exists, replacing", True, asset_name)
                 api("DELETE", f"/repos/{SLUG}/releases/assets/{a['id']}")
+                step("replace existing asset", True, asset_name)
                 break
     upload_url = rel["upload_url"].split("{")[0]
     status, body = api("POST", upload_url + f"?name={asset_name}",
@@ -178,14 +168,8 @@ def ensure_store_pr():
     fork_slug = os.environ.get("STORE_FORK") or f"{USER}/https-github.com-{STORE_REPO.replace('/', '-')}-fork"
     status, fork = api("GET", f"/repos/{fork_slug}")
     if status != 200:
-        status, fork = api("POST", f"/repos/{STORE_REPO}/forks", data={})
-        if status not in (200, 201, 202):
-            return step("fork store repo", False, str(fork)[:300])
-        fork_slug = fork["full_name"]
-        for _ in range(30):
-            if api("GET", f"/repos/{fork_slug}/git/ref/heads/main")[0] == 200:
-                break
-            time.sleep(2)
+        return step("fork store repo", False,
+                    f"{fork_slug} not reachable ({status}); fork {STORE_REPO} first")
     step("fork store repo", True, fork_slug)
 
     status, upstream = api("GET", f"/repos/{STORE_REPO}/contents/index.json?ref=main")
@@ -206,8 +190,7 @@ def ensure_store_pr():
     status, fork_ref = api("GET", f"/repos/{fork_slug}/git/ref/heads/main")
     fork_sha = fork_ref["object"]["sha"] if status == 200 else ""
     if fork_sha != upstream_sha:
-        status, merged = api("POST", f"/repos/{fork_slug}/merge-upstream",
-                             data={"branch": "main"})
+        status, merged = api("POST", f"/repos/{fork_slug}/merge-upstream", data={"branch": "main"})
         step("sync fork with upstream", status in (200, 201, 409),
              (merged or {}).get("merge_type") or str(merged)[:200])
         status, fork_ref = api("GET", f"/repos/{fork_slug}/git/ref/heads/main")
@@ -215,9 +198,7 @@ def ensure_store_pr():
             return step("read fork ref", False, str(fork_ref)[:300])
     base_sha = fork_ref["object"]["sha"]
     if base_sha != upstream_sha:
-        step("fork still behind upstream", False,
-             f"{base_sha[:12]} != {upstream_sha[:12]}")
-        return False
+        return step("fork behind upstream", False, f"{base_sha[:12]} != {upstream_sha[:12]}")
     step("fork in sync", True, base_sha[:12])
 
     status, _ = api("GET", f"/repos/{fork_slug}/git/ref/heads/{STORE_BRANCH}")
@@ -242,10 +223,10 @@ def ensure_store_pr():
     if not step("commit index.json", status in (200, 201), str(b)[:300]):
         return False
 
-    owner = fork_slug.split("/")[0]
     if os.environ.get("STORE_DRY_RUN") == "1":
-        step("dry run, skipping pull request", True, f"branch {STORE_BRANCH} ready on {fork_slug}")
-        return True
+        return step("dry run", True, f"branch {STORE_BRANCH} ready on {fork_slug}")
+
+    owner = fork_slug.split("/")[0]
     time.sleep(2)
     status, pr = api("POST", f"/repos/{STORE_REPO}/pulls", data={
         "title": f"update {PLUGIN_ID} to {VERSION}",
@@ -258,21 +239,29 @@ def ensure_store_pr():
             f"- 本地已通过打包自检（16MiB / 512 文件 / 单文件 4MiB / 解压 32MiB）与 `unzip -t`"
         ),
     })
-    ok = step("open pull request", status in (200, 201), str(pr)[:300])
-    if ok:
+    if step("open pull request", status in (200, 201), str(pr)[:300]):
         print("\nPR:", pr["html_url"])
-    return ok
+        return True
+    return False
 
 
 def main():
     if not TOKEN:
-        print("no GitHub token available (GH_PAT unset and ce-clone remote has none)", file=sys.stderr)
+        print("no GitHub token (GH_PAT unset and ce-clone remote has none)", file=sys.stderr)
         return 2
     if not ARCHIVE.exists():
-        print(f"missing {ARCHIVE}", file=sys.stderr)
+        print(f"missing {ARCHIVE}; run build.py first", file=sys.stderr)
         return 2
-    if not ensure_repo():
+
+    status, repo = api("GET", f"/repos/{SLUG}")
+    if status != 200:
+        print(f"[fail] repository {SLUG} not accessible ({status}): "
+              f"{(repo or {}).get('message', '')}", file=sys.stderr)
+        print(f"       create it at https://github.com/new?name={REPO} (owner {USER}), then rerun.",
+              file=sys.stderr)
         return 1
+    step("repository reachable", True, repo["full_name"])
+
     if not push_source():
         return 1
     if not ensure_release():

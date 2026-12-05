@@ -1,12 +1,12 @@
 {
   "manifestVersion": 1,
-  "id": "dsh.purge",
+  "id": "mira-dawn.dsh-purge",
   "name": {
     "default": "DSH Purge",
     "zh-CN": "破甲注入器"
   },
   "version": "1.0.8",
-  "publisher": "dsh",
+  "publisher": "mira-dawn",
   "repository": "https://github.com/Mira-dawn/dsh-purge",
   "description": {
     "default": "Ship the DeepSeek Harness jailbreak prompt library into AiCode: browse and edit the persona prompt plus six red-team role prompts, inject them into AiCode custom prompts or a DSH prompt-inject.md, and install the bundled red-team skill pack.",
